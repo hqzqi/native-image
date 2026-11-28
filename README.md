@@ -1,8 +1,6 @@
 
-                                                                                                                        
-┌┐╷┌─┐╶┬╴╷╷ ╷┌─╴   ╷┌┬┐┌─┐┌─╴┌─╴
-│└┤├─┤ │ ││┌┘├╴    ││││├─┤│╶┐├╴ 
-╵ ╵╵ ╵ ╵ ╵└┘ └─╴   ╵╵ ╵╵ ╵└─┘└─╴
+<img width="484" height="100" alt="ascii-art-text" src="https://github.com/user-attachments/assets/5a6b2683-58d3-422c-83d8-0ea004812279" />
+
                                                                                                                         
 .appimage TO native launcher 
 
