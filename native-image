@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Native Image - install AppImages and Linux binaries as native desktop apps.
+
+Version 1.0.0
+
+Native Image copies an executable into a hidden file in your home directory,
+extracts an icon from it, writes a .desktop launcher, and optionally pins the
+app to the GNOME dock. It works with AppImages and plain Linux ELF binaries.
+
+Dependencies:
+    Python 3.8+, GTK 3 via PyGObject (gi.repository Gtk/GdkPixbuf), Pillow (optional).
+
+Usage:
+    native-image                              Open the graphical installer
+    native-image PATH                         Open the GUI with PATH preloaded
+    native-image --file PATH [--name NAME]    Install a local file without the GUI
+    native-image --url URL [--name NAME]      Download and install without the GUI
+    native-image --version                    Print the version
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import mmap
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unicodedata
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, GLib, Gtk, Pango
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+APP_NAME = "Native Image"
+VERSION = "1.0.0"
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+HOME = Path.home()
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+APPS_DIR = DATA_HOME / "applications"
+HICOLOR_DIR = DATA_HOME / "icons" / "hicolor"
+ICON_DIR = HICOLOR_DIR / "512x512" / "apps"
+
+
+# ---------------------------------------------------------------------------
+# Small utilities
+# ---------------------------------------------------------------------------
+
+def run_idle(fn, *args):
+    """Run a GUI callback on the GTK main thread."""
+    def callback():
+        fn(*args)
+        return False
+    GLib.idle_add(callback)
+
+
+def slugify(value):
+    """Turn a display name into a safe desktop/icon identifier."""
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = value.encode("ascii", "ignore").decode("ascii")
+    value = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return (value or "app")[:48]
+
+
+def pretty_name(filename):
+    """Guess a display name from a file name such as Foo-x86_64.AppImage."""
+    stem = Path(filename).name
+    for ext in (".appimage", ".bin"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    for _ in range(3):
+        cleaned = re.sub(
+            r"[ _-]*(?:linux|linux64|x86[ _-]?64|amd64|x64|noarch|portable|appimage)$",
+            "",
+            stem,
+            flags=re.I,
+        )
+        if cleaned == stem:
+            break
+        stem = cleaned
+    stem = re.sub(r"[-_]+", " ", stem).strip()
+    return stem.title() if stem else "App"
+
+
+def is_supported(path):
+    """Accept ELF executables and AppImages."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    return head.startswith(b"\x7fELF") or (len(head) >= 10 and head[8:10] == b"AI")
+
+
+def desktop_escape(value):
+    """Escape a value for a .desktop file."""
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+
+def desktop_exec(path):
+    """Quote an executable path for the Exec key."""
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}" %u'
+
+
+# ---------------------------------------------------------------------------
+# Icon handling (Pillow is optional)
+# ---------------------------------------------------------------------------
+
+def png_chunk(kind, data):
+    checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+
+def fallback_icon_bytes():
+    """Generate a 512x512 blue download-arrow icon without external libraries."""
+    size, radius = 512, 104
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)  # PNG filter: none
+        for x in range(size):
+            dx = max(radius - x, x - (size - 1 - radius), 0)
+            dy = max(radius - y, y - (size - 1 - radius), 0)
+            if dx * dx + dy * dy > radius * radius:
+                raw += b"\x00\x00\x00\x00"
+                continue
+            arrow = (
+                (222 <= x <= 290 and 170 <= y <= 258)
+                or (258 < y <= 340 and abs(x - 256) <= (340 - y) * 78 // 82)
+                or (120 <= x <= 392 and 360 <= y <= 404)
+            )
+            raw += b"\xf5\xf9\xff\xff" if arrow else b"\x20\x6e\xb4\xff"
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (
+        PNG_SIG
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + png_chunk(b"IEND", b"")
+    )
+
+
+def normalize_icon(data):
+    """Return a 512x512 RGBA PNG, using the embedded icon when possible."""
+    if not data or not data.startswith(PNG_SIG):
+        return fallback_icon_bytes()
+    if Image is None:
+        return data
+    try:
+        image = Image.open(io.BytesIO(data)).convert("RGBA")
+        if image.size == (512, 512):
+            return data
+        image.thumbnail((512, 512), Image.LANCZOS)
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.paste(image, ((512 - image.width) // 2, (512 - image.height) // 2))
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Binary inspection
+# ---------------------------------------------------------------------------
+
+def read_png_at(mm, pos):
+    """Read a complete PNG stream starting at pos, or return None."""
+    p = pos + 8
+    while p + 12 <= len(mm):
+        length = struct.unpack(">I", mm[p:p + 4])[0]
+        kind = mm[p + 4:p + 8]
+        if length > 50_000_000:
+            return None
+        p += 12 + length
+        if p > len(mm):
+            return None
+        if kind == b"IEND":
+            return bytes(mm[pos:p]) if p - pos <= 100_000_000 else None
+    return None
+
+
+def scan_binary(path):
+    """Read an embedded [Desktop Entry] and the largest embedded PNG icon."""
+    meta, icon_bytes, best = {}, None, 0
+    try:
+        with open(path, "rb") as fh:
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                idx = mm.find(b"[Desktop Entry]")
+                if idx != -1:
+                    lines = mm[idx:idx + 4096].decode("utf-8", "ignore").splitlines()
+                    for line in lines[1:]:
+                        if not line.strip() or line.startswith("["):
+                            break
+                        if "=" in line:
+                            key, value = line.split("=", 1)
+                            meta[key.strip().lower()] = value.strip()
+
+                pos = 0
+                while True:
+                    pos = mm.find(PNG_SIG, pos)
+                    if pos == -1:
+                        break
+                    data = read_png_at(mm, pos)
+                    if data and len(data) >= 24 and data[12:16] == b"IHDR":
+                        width, height = struct.unpack(">II", data[16:24])
+                        if width >= 32 and height >= 32 and width * height > best:
+                            best = width * height
+                            icon_bytes = data
+                    pos += 4
+    except (OSError, ValueError):
+        pass
+    return meta, icon_bytes
+
+
+# ---------------------------------------------------------------------------
+# Installation
+# ---------------------------------------------------------------------------
+
+def gsettings(args):
+    try:
+        return subprocess.run(["gsettings", *args], capture_output=True, text=True)
+    except OSError:
+        return None
+
+
+def add_to_favorites(desktop_id):
+    """Pin a desktop entry to the GNOME dock when gsettings is available."""
+    result = gsettings(["get", "org.gnome.shell", "favorite-apps"])
+    if result is None or result.returncode != 0:
+        return False
+    if desktop_id in result.stdout:
+        return True
+    items = [
+        item.strip().strip("'")
+        for item in result.stdout.strip().strip("[]").split(",")
+        if item.strip()
+    ]
+    items.append(desktop_id)
+    value = "[" + ", ".join("'" + i.replace("'", "") + "'" for i in items) + "]"
+    result = gsettings(["set", "org.gnome.shell", "favorite-apps", value])
+    return result is not None and result.returncode == 0
+
+
+def install_app(source, name, comment, add_favorite=True, icon_bytes=None, meta=None):
+    """Install source as a hidden app with a launcher and icon."""
+    name = (name or "").strip() or "App"
+    comment = (comment or "").strip() or f"Installed with {APP_NAME}"
+    source = Path(source)
+    if not is_supported(source):
+        raise RuntimeError("That file is not a Linux executable or AppImage.")
+
+    if meta is None or icon_bytes is None:
+        found_meta, found_icon = scan_binary(source)
+        meta = found_meta if meta is None else meta
+        icon_bytes = found_icon if icon_bytes is None else icon_bytes
+
+    slug = slugify(name)
+    target = HOME / ("." + slug)
+    same_file = target.exists() and target.resolve() == source.resolve()
+    if target.exists() and not same_file:
+        backup = HOME / ("." + slug + ".bak")
+        if backup.exists():
+            backup.unlink()
+        target.replace(backup)
+    if not same_file:
+        shutil.copy2(source, target)
+    os.chmod(target, 0o755)
+
+    ICON_DIR.mkdir(parents=True, exist_ok=True)
+    icon_file = ICON_DIR / (slug + ".png")
+    icon_file.write_bytes(normalize_icon(icon_bytes))
+
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    desktop_id = slug + ".desktop"
+    desktop_file = APPS_DIR / desktop_id
+    if desktop_file.exists() and str(target) not in desktop_file.read_text(errors="ignore"):
+        desktop_id = "native-" + slug + ".desktop"
+        desktop_file = APPS_DIR / desktop_id
+
+    categories = (meta.get("categories") or "Utility;").strip()
+    if not categories.endswith(";"):
+        categories += ";"
+
+    desktop_file.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={desktop_escape(name)}\n"
+        f"Exec={desktop_exec(target)}\n"
+        f"Icon={slug}\n"
+        f"StartupWMClass={desktop_escape(name)}\n"
+        f"Comment={desktop_escape(comment)}\n"
+        f"Categories={categories}\n"
+        "Terminal=false\n"
+    )
+
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(APPS_DIR)], capture_output=True)
+    if shutil.which("gtk-update-icon-cache"):
+        subprocess.run(["gtk-update-icon-cache", "-f", "-t", str(HICOLOR_DIR)],
+                       capture_output=True)
+    pinned = add_to_favorites(desktop_id) if add_favorite else False
+
+    return {
+        "name": name,
+        "desktop_id": desktop_id,
+        "desktop_file": desktop_file,
+        "target": target,
+        "icon_file": icon_file,
+        "pinned": pinned,
+    }
+
+
+def download_file(url, on_fraction=None, on_pulse=None):
+    """Download url to a temporary file and return its path."""
+    fd, path = tempfile.mkstemp(prefix="native-image-")
+    os.close(fd)
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": f"{APP_NAME}/{VERSION}"}
+        )
+        with urllib.request.urlopen(request, timeout=120) as response, open(path, "wb") as out:
+            total = int(response.headers.get("Content-Length") or 0)
+            received = 0
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                received += len(chunk)
+                if total and on_fraction:
+                    on_fraction(min(received / total, 0.95))
+                elif on_pulse:
+                    on_pulse()
+        return path
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Graphical installer
+# ---------------------------------------------------------------------------
+
+class NativeImageWindow(Gtk.Window):
+    def __init__(self, initial_path=None):
+        super().__init__(title=APP_NAME)
+        self.set_default_size(640, 640)
+        self.set_border_width(22)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.source_path = None
+        self.busy = False
+        self.last_auto_name = ""
+        self.last_auto_comment = ""
+        self.icon_bytes = None
+        self.meta = {}
+        self.build_ui()
+        if initial_path:
+            GLib.idle_add(self.load_path, initial_path)
+
+    def build_ui(self):
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(main)
+
+        title = Gtk.Label(label="Install an app natively")
+        title.set_xalign(0)
+        title.get_style_context().add_class("title")
+        main.pack_start(title, False, False, 0)
+
+        subtitle = Gtk.Label(
+            label="Pick an AppImage or Linux binary. It gets hidden in your home folder, "
+                  "given an icon, and added to your app menu."
+        )
+        subtitle.set_xalign(0)
+        subtitle.set_line_wrap(True)
+        subtitle.get_style_context().add_class("dim-label")
+        main.pack_start(subtitle, False, False, 0)
+
+        grid = Gtk.Grid(row_spacing=12, column_spacing=14)
+        main.pack_start(grid, False, False, 4)
+
+        file_button = Gtk.FileChooserButton(title="Choose an AppImage")
+        file_button.set_action(Gtk.FileChooserAction.OPEN)
+        file_filter = Gtk.FileFilter()
+        file_filter.set_name("AppImages and executables")
+        file_filter.add_pattern("*.AppImage")
+        file_filter.add_pattern("*.appimage")
+        file_filter.add_pattern("*")
+        file_button.add_filter(file_filter)
+        file_button.connect("file-set", self.on_file_set)
+        self.file_button = file_button
+
+        self.url_entry = Gtk.Entry()
+        self.url_entry.set_placeholder_text("https://example.com/MyApp-x86_64.AppImage")
+        self.url_entry.connect("changed", self.on_url_changed)
+        url_button = Gtk.Button(label="Download && install")
+        url_button.connect("clicked", self.on_download_clicked)
+        url_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        url_box.pack_start(self.url_entry, True, True, 0)
+        url_box.pack_start(url_button, False, False, 0)
+
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_placeholder_text("App name")
+        self.name_entry.connect("changed", self.on_name_changed)
+
+        self.comment_entry = Gtk.Entry()
+        self.comment_entry.set_placeholder_text("Short description")
+
+        self.icon_image = Gtk.Image()
+        self.icon_image.set_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+
+        self.favorite_check = Gtk.CheckButton(label="Pin to GNOME dock / favorites")
+        self.favorite_check.set_active(True)
+
+        rows = [
+            ("App file", file_button),
+            ("Or URL", url_box),
+            ("Name", self.name_entry),
+            ("Description", self.comment_entry),
+            ("Icon", self.icon_image),
+            ("", self.favorite_check),
+        ]
+        for row, (label_text, widget) in enumerate(rows):
+            if label_text:
+                label = Gtk.Label(label=label_text)
+                label.set_xalign(1)
+                label.get_style_context().add_class("dim-label")
+                grid.attach(label, 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            widget.set_hexpand(True)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_pulse_step(0.02)
+        main.pack_start(self.progress, False, False, 6)
+
+        self.status = Gtk.Label(label="Choose a file or paste a URL to get started.")
+        self.status.set_xalign(0)
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status.get_style_context().add_class("dim-label")
+        main.pack_start(self.status, False, False, 0)
+
+        self.install_button = Gtk.Button(label="Install as native app")
+        self.install_button.get_style_context().add_class("suggested-action")
+        self.install_button.set_sensitive(False)
+        self.install_button.connect("clicked", self.on_install_clicked)
+        main.pack_start(self.install_button, False, False, 4)
+
+        version_label = Gtk.Label(label=f"{APP_NAME} {VERSION}")
+        version_label.get_style_context().add_class("dim-label")
+        main.pack_start(version_label, False, False, 0)
+
+        self.controls = [file_button, url_button, self.url_entry, self.name_entry,
+                         self.comment_entry, self.favorite_check]
+
+    def set_progress(self, fraction):
+        run_idle(self.progress.set_fraction, max(0.0, min(1.0, fraction)))
+
+    def pulse_progress(self):
+        run_idle(self.progress.pulse)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        for control in self.controls:
+            control.set_sensitive(not busy)
+        self.install_button.set_sensitive(not busy and bool(self.source_path))
+
+    def auto_details(self, name, comment):
+        if (not self.name_entry.get_text().strip()
+                or self.name_entry.get_text() == self.last_auto_name):
+            self.name_entry.set_text(name)
+            self.last_auto_name = name
+        if (not self.comment_entry.get_text().strip()
+                or self.comment_entry.get_text() == self.last_auto_comment):
+            self.comment_entry.set_text(comment)
+            self.last_auto_comment = comment
+
+    def show_icon(self, data):
+        if not data:
+            return
+        self.icon_bytes = data
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+            loader.write(data)
+            loader.close()
+            pixbuf = loader.get_pixbuf().scale_simple(
+                64, 64, GdkPixbuf.InterpType.BILINEAR
+            )
+            self.icon_image.set_from_pixbuf(pixbuf)
+        except Exception:
+            pass
+
+    def dialog(self, title, text, error=False):
+        kind = Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO
+        dlg = Gtk.MessageDialog(parent=self, flags=0, type=kind,
+                                buttons=Gtk.ButtonsType.OK, message_format=title)
+        dlg.format_secondary_text(text)
+        dlg.run()
+        dlg.destroy()
+
+    def on_name_changed(self, entry):
+        self.install_button.set_sensitive(not self.busy and bool(self.source_path))
+
+    def on_url_changed(self, entry):
+        self.install_button.set_sensitive(
+            not self.busy and bool(self.source_path or entry.get_text().strip())
+        )
+
+    def on_file_set(self, button):
+        if button.get_filename():
+            self.load_path(button.get_filename())
+
+    def load_path(self, path):
+        self.source_path = path
+        self.status.set_label("Reading " + os.path.basename(path))
+        self.meta, icon = scan_binary(path)
+        name = self.meta.get("name") or pretty_name(path)
+        comment = self.meta.get("comment") or f"Installed with {APP_NAME}"
+        self.auto_details(name, comment)
+        self.show_icon(icon)
+        self.install_button.set_sensitive(True)
+        self.status.set_label("Ready: " + os.path.basename(path))
+        return False
+
+    def on_download_clicked(self, button):
+        url = self.url_entry.get_text().strip()
+        if not re.match(r"^(https?|file)://", url):
+            self.dialog("Invalid URL", "Enter an http://, https:// or file:// URL.", True)
+            return
+        self.start_task(self.download_and_install_task, url,
+                        self.favorite_check.get_active())
+
+    def on_install_clicked(self, button):
+        if self.source_path:
+            self.start_task(self.install_task, self.source_path,
+                            self.name_entry.get_text(),
+                            self.comment_entry.get_text(),
+                            self.favorite_check.get_active())
+        else:
+            self.on_download_clicked(button)
+
+    def start_task(self, fn, *args):
+        if self.busy:
+            return
+        self.set_busy(True)
+        self.progress.set_fraction(0.0)
+        self.status.set_label("Working…")
+
+        def worker():
+            try:
+                result = fn(*args)
+                run_idle(self.finish_success, result)
+            except Exception as exc:
+                run_idle(self.finish_error, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def download_and_install_task(self, url, favorite):
+        path = download_file(url, self.set_progress, self.pulse_progress)
+        try:
+            filename = urllib.parse.unquote(urllib.parse.urlparse(url).path) or "downloaded-app"
+            meta, icon = scan_binary(path)
+            name = meta.get("name") or pretty_name(filename)
+            comment = meta.get("comment") or f"Installed with {APP_NAME}"
+            run_idle(self.auto_details, name, comment)
+            run_idle(self.show_icon, icon)
+            run_idle(self.status.set_label, "Installing " + os.path.basename(filename))
+            return install_app(path, name, comment, add_favorite=favorite,
+                               icon_bytes=icon, meta=meta)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def install_task(self, path, name, comment, favorite):
+        return install_app(path, name, comment, add_favorite=favorite,
+                           icon_bytes=self.icon_bytes, meta=self.meta or None)
+
+    def finish_success(self, result):
+        self.set_busy(False)
+        self.progress.set_fraction(1.0)
+        self.status.set_label("Installed " + result["name"])
+        details = (
+            f"Hidden app: {result['target']}\n"
+            f"Launcher: {result['desktop_file']}\n"
+            f"Icon: {result['icon_file']}\n"
+            + ("Pinned to the GNOME dock.\n" if result["pinned"]
+               else "Not pinned to the dock.\n")
+            + "\nFind it in Activities → Apps."
+        )
+        self.dialog(result["name"] + " installed", details)
+
+    def finish_error(self, message):
+        self.set_busy(False)
+        self.progress.set_fraction(0.0)
+        self.status.set_label("Failed: " + message)
+        self.dialog("Installation failed", message, error=True)
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="native-image",
+        description=f"{APP_NAME} {VERSION} - install AppImages and binaries as native apps.",
+    )
+    parser.add_argument("path", nargs="?", help="File to open in the graphical installer")
+    parser.add_argument("--file", metavar="PATH", help="Install a file without the GUI")
+    parser.add_argument("--url", metavar="URL", help="Download and install without the GUI")
+    parser.add_argument("--name", metavar="NAME", help="Override the app name")
+    parser.add_argument("--comment", metavar="TEXT", help="Override the description")
+    parser.add_argument("--no-favorite", action="store_true",
+                        help="Do not pin the installed app to the GNOME dock")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    return parser.parse_args(argv)
+
+
+def headless_install(args):
+    favorite = not args.no_favorite
+    if args.url:
+        path = download_file(args.url)
+        try:
+            filename = urllib.parse.unquote(urllib.parse.urlparse(args.url).path)
+            filename = filename or "downloaded-app"
+            meta, icon = scan_binary(path)
+            name = args.name or meta.get("name") or pretty_name(filename)
+            comment = args.comment or meta.get("comment") or f"Installed with {APP_NAME}"
+            result = install_app(path, name, comment, favorite, icon, meta)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    else:
+        meta, icon = scan_binary(args.file)
+        name = args.name or meta.get("name") or pretty_name(args.file)
+        comment = args.comment or meta.get("comment") or f"Installed with {APP_NAME}"
+        result = install_app(args.file, name, comment, favorite, icon, meta)
+
+    print(f"Installed {result['name']}")
+    print(f"  Hidden app: {result['target']}")
+    print(f"  Launcher:   {result['desktop_file']}")
+    print(f"  Icon:       {result['icon_file']}")
+    if result["pinned"]:
+        print("  Pinned to GNOME favorites.")
+    return result
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.file or args.url:
+        try:
+            headless_install(args)
+        except Exception as exc:
+            print(f"{APP_NAME}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    initial = args.path
+    if initial and not os.path.isfile(initial):
+        print(f"{APP_NAME}: not a file: {initial}", file=sys.stderr)
+        initial = None
+    window = NativeImageWindow(initial)
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
